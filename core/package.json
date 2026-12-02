@@ -36,7 +36,7 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1113.0",
     "@aws-sdk/lib-storage": "^3.1113.0",
-    "drizzle-orm": "^0.38.2",
+    "drizzle-orm": "^0.45.2",
     "pg": "^8.13.1",
     "pino": "^9.5.0",
     "pino-pretty": "^13.0.0",
