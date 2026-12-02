@@ -32,6 +32,16 @@ export interface HealthReport {
    * path, so a reader can tell "never idle" from "not idle right now".
    */
   idle?: true;
+  /**
+   * Why `status` is down when the cause is deliberate rather than a fault.
+   * `fenced` means the process is waiting at boot for the fence (see
+   * `runtime/fence.ts`): the marker must name this node and the database must
+   * accept writes before anything else starts. Absent on the normal path, which
+   * is every process without a fence configured.
+   */
+  reason?: 'fenced';
+  /** While fenced, the conditions not yet met. */
+  waitingFor?: ('marker' | 'writable')[];
 }
 
 export interface DiagnosticsReport {
@@ -142,6 +152,19 @@ export interface DiagnosticsReport {
    * idling instance, which holds no shards and so serves no rooms.
    */
   wordFilter?: { disabled: boolean };
+  /**
+   * The fence (`runtime/fence.ts`). `{ configured: false }` without one, which is
+   * every self-host. `state`, `active`, `epoch`, `lastOkAt` and
+   * `consecutiveFailures` answer whether this process is serving on fresh
+   * evidence or on a marker it last read long ago.
+   */
+  fence?: Record<string, unknown>;
+  /**
+   * Discord REST requests answered 401, 403 or 429, counted per ten-minute
+   * window. Discord bans an IP that makes too many in that window, and every
+   * process on one address shares the allowance.
+   */
+  invalidRequests?: Record<string, unknown>;
 }
 
 export interface HealthServerOptions {

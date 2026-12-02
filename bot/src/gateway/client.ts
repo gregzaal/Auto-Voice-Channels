@@ -78,6 +78,10 @@ export function buildGatewayClient(options: GatewayOptions): Client {
       ThreadManager: 0,
     }),
     sweepers: Options.DefaultSweeperSettings,
+    // Every 401, 403 and 429 becomes an `invalidRequestWarning` event, which
+    // `runtime/invalidRequests.ts` counts. Discord bans an IP that makes too
+    // many in ten minutes, and the default (0) emits nothing at all.
+    rest: { invalidRequestWarningInterval: 1 },
     ...(options.buildIdentifyThrottler
       ? { ws: { buildIdentifyThrottler: options.buildIdentifyThrottler } }
       : {}),

@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { gracefulDrain, type ShutdownDeps } from './shutdown.js';
+import {
+  drainBeforeHandler,
+  gracefulDrain,
+  installShutdown,
+  SELF_DRAIN_DEADLINE_MS,
+  type ShutdownDeps,
+} from './shutdown.js';
 import { fakeLogger } from './testUtils.js';
 
 /** Builds ShutdownDeps whose every teardown step records its label in `order`. */
@@ -156,5 +162,165 @@ describe('gracefulDrain', () => {
     const order: string[] = [];
     const deps = depsRecording(order);
     await expect(gracefulDrain({ ...deps, gatewaySupervisor: undefined })).resolves.toBeUndefined();
+  });
+});
+
+describe('gracefulDrain with a fence', () => {
+  /**
+   * The fence's own timer must not outlive the drain, and must stop before the
+   * gateway goes: a check landing mid-drain would only report a stand-down
+   * that is already happening.
+   */
+  it('stops the fence and the invalid-request counter before the gateway goes', async () => {
+    const order: string[] = [];
+    await gracefulDrain({
+      ...depsRecording(order),
+      fence: { stop: () => order.push('fence.stop') },
+      invalidRequests: { stop: () => order.push('invalidRequests.stop') },
+      eventLoopDelay: { stop: () => order.push('eventLoopDelay.stop') },
+    });
+    expect(order).toContain('fence.stop');
+    expect(order).toContain('invalidRequests.stop');
+    expect(order).toContain('eventLoopDelay.stop');
+    expect(order.indexOf('fence.stop')).toBeLessThan(order.indexOf('drainAll'));
+    expect(order.indexOf('fence.stop')).toBeLessThan(order.indexOf('client.destroy'));
+    expect(order.indexOf('invalidRequests.stop')).toBeLessThan(order.indexOf('closeDb'));
+    // After the final metrics flush, which takes the last event-loop window.
+    expect(order.indexOf('eventLoopDelay.stop')).toBeGreaterThan(
+      order.indexOf('metricsCollector.stop'),
+    );
+  });
+});
+
+describe('installShutdown', () => {
+  /** Leaves the process's signal listeners as they were found. */
+  function withSignals<T>(fn: () => T): T {
+    const before = {
+      SIGINT: process.listeners('SIGINT'),
+      SIGTERM: process.listeners('SIGTERM'),
+    };
+    try {
+      return fn();
+    } finally {
+      for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+        for (const l of process.listeners(signal)) {
+          if (!before[signal].includes(l)) process.off(signal, l);
+        }
+      }
+    }
+  }
+
+  /**
+   * A fence stand-down exits 0, which an `on-failure` restart policy does not
+   * restart, and only once the drain is done: the gateway destroyed and the
+   * leases released.
+   */
+  it('exits 0 after the drain on a stand-down', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const order: string[] = [];
+    const deps = depsRecording(order);
+    const handler = withSignals(() => installShutdown(deps));
+    handler('fence-stand-down', 0, { selfInitiated: true });
+    await vi.waitFor(() => expect(exit).toHaveBeenCalled());
+    expect(exit).toHaveBeenCalledWith(0);
+    expect(order).toContain('client.destroy');
+    expect(order).toContain('releaseAll');
+    expect(order.at(-1)).toBe('closeDb');
+    exit.mockRestore();
+  });
+
+  /**
+   * Nothing outside bounds a drain the process started itself, and exit 0 on a
+   * hung drain is still the right code: the process must not come back.
+   */
+  it('bounds a stand-down drain and still exits 0', async () => {
+    vi.useFakeTimers();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const deps = depsRecording([]);
+    deps.dispatcher = {
+      drainAll: () => new Promise<void>(() => {}),
+    } as unknown as ShutdownDeps['dispatcher'];
+    const handler = withSignals(() => installShutdown(deps));
+    handler('fence-stand-down', 0, { selfInitiated: true });
+    await vi.advanceTimersByTimeAsync(SELF_DRAIN_DEADLINE_MS);
+    expect(exit).toHaveBeenCalledWith(0);
+    exit.mockRestore();
+    vi.useRealTimers();
+  });
+
+  it('exits 0 even when a stand-down drain fails', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const deps = depsRecording([]);
+    deps.closeDb = async () => {
+      throw new Error('pool already gone');
+    };
+    const handler = withSignals(() => installShutdown(deps));
+    handler('fence-stand-down', 0, { selfInitiated: true });
+    await vi.waitFor(() => expect(exit).toHaveBeenCalled());
+    expect(exit).toHaveBeenCalledWith(0);
+    exit.mockRestore();
+  });
+
+  /** The existing contract for a signal: a failed drain is still a failure. */
+  it('keeps exiting 1 when a signal-driven drain fails', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const deps = depsRecording([]);
+    deps.closeDb = async () => {
+      throw new Error('pool already gone');
+    };
+    const handler = withSignals(() => installShutdown(deps));
+    handler('SIGTERM', 0);
+    await vi.waitFor(() => expect(exit).toHaveBeenCalled());
+    expect(exit).toHaveBeenCalledWith(1);
+    exit.mockRestore();
+  });
+});
+
+describe('drainBeforeHandler', () => {
+  /**
+   * A stand-down can land while boot is still logging in, before the full drain
+   * handler exists. Ready shards are already handling commands by then, so the
+   * gateway still has to close before the leases go, in the same order the full
+   * drain uses.
+   */
+  it('stops login, drains, destroys the gateway, then releases leases', async () => {
+    const order: string[] = [];
+    await drainBeforeHandler({
+      stopGatewayLogin: () => order.push('stopGatewayLogin'),
+      client: {
+        removeAllListeners: () => order.push('removeAllListeners'),
+        destroy: async () => void order.push('client.destroy'),
+      },
+      dispatcher: { drainAll: async () => void order.push('drainAll') },
+      leaseManager: { releaseAll: async () => void order.push('releaseAll') },
+      logger: fakeLogger(),
+    });
+    expect(order).toEqual([
+      'stopGatewayLogin',
+      'removeAllListeners',
+      'drainAll',
+      'client.destroy',
+      'releaseAll',
+    ]);
+  });
+
+  /** During migrations none of it exists yet, and there is nothing to do. */
+  it('copes with nothing built yet', async () => {
+    await expect(drainBeforeHandler({ logger: fakeLogger() })).resolves.toBeUndefined();
+  });
+
+  it('keeps going past a step that fails', async () => {
+    const order: string[] = [];
+    await drainBeforeHandler({
+      client: {
+        removeAllListeners: () => order.push('removeAllListeners'),
+        destroy: async () => {
+          throw new Error('already destroyed');
+        },
+      },
+      leaseManager: { releaseAll: async () => void order.push('releaseAll') },
+      logger: fakeLogger(),
+    });
+    expect(order).toEqual(['removeAllListeners', 'releaseAll']);
   });
 });

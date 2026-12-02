@@ -126,8 +126,16 @@ export class BackupStorage {
     return res.Body as Readable;
   }
 
-  async getText(key: string): Promise<string> {
-    const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
+  /**
+   * An object's body as text. `abortSignal` bounds the whole request, retries
+   * included, for a caller on a fixed interval (the fence) that must not wedge
+   * on one hung read.
+   */
+  async getText(key: string, options: { abortSignal?: AbortSignal } = {}): Promise<string> {
+    const res = await this.client.send(
+      new GetObjectCommand({ Bucket: this.bucket, Key: key }),
+      options.abortSignal ? { abortSignal: options.abortSignal } : {},
+    );
     if (!res.Body) throw new Error(`Object ${key} has no body`);
     return res.Body.transformToString();
   }

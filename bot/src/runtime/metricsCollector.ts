@@ -81,6 +81,18 @@ export interface MetricsCollectorDeps {
   /** Injectable RSS reader, for tests. Defaults to `process.memoryUsage.rss`. */
   readRss?: () => number;
   /**
+   * The gateway heartbeat round trip in ms, sampled with the other live values.
+   * Negative (discord.js's "no heartbeat yet") records nothing. Absent records
+   * nothing, which is the idle and test case.
+   */
+  readGatewayPing?: () => number;
+  /**
+   * The event-loop delay histogram, read and reset once per flush so each flush
+   * contributes the p99 of its own window. Undefined from `takeP99Ms` means the
+   * window had no samples.
+   */
+  eventLoopDelay?: { takeP99Ms: () => number | undefined };
+  /**
    * Polls Discord for this application's gateway limits, or undefined to skip.
    *
    * Returns undefined on failure rather than a fallback, and the distinction
@@ -422,6 +434,7 @@ export class MetricsCollector {
     await this.flushing?.catch(() => {});
     if (await this.writesDisabled()) return;
     this.sampleNow();
+    this.sampleLoopDelay();
     await this.flush().catch((err: unknown) => {
       this.deps.logger.warn({ err }, 'final metrics flush failed');
     });
@@ -496,6 +509,35 @@ export class MetricsCollector {
     } catch (err) {
       this.deps.logger.debug({ err }, 'metrics sample failed');
     }
+    /**
+     * Its own `try`, so a reader that throws costs this one number rather than
+     * the samples above. Keyed by instance like rss.
+     */
+    try {
+      const ping = this.deps.readGatewayPing?.();
+      if (ping !== undefined && Number.isFinite(ping) && ping >= 0) {
+        this.observePeak(METRICS.GATEWAY_PING_PEAK, Math.round(ping), this.deps.instanceId);
+      }
+    } catch (err) {
+      this.deps.logger.debug({ err }, 'gateway ping sample failed');
+    }
+  }
+
+  /**
+   * Reads the event-loop delay p99 for the window since the last flush, and
+   * resets it. Once per flush, not per sample: a 30 s window's p99 is a
+   * handful of slow ticks, and the question is how this process ran over the
+   * flush interval.
+   */
+  private sampleLoopDelay(): void {
+    try {
+      const p99 = this.deps.eventLoopDelay?.takeP99Ms();
+      if (p99 !== undefined && Number.isFinite(p99) && p99 >= 0) {
+        this.observePeak(METRICS.EVENT_LOOP_DELAY_P99_PEAK, Math.round(p99), this.deps.instanceId);
+      }
+    } catch (err) {
+      this.deps.logger.debug({ err }, 'event-loop delay sample failed');
+    }
   }
 
   /**
@@ -519,6 +561,8 @@ export class MetricsCollector {
   }
 
   private async runTick(): Promise<void> {
+    // First, so the window closes on the tick whether or not writes are allowed.
+    this.sampleLoopDelay();
     /**
      * Polled BEFORE the kill-switch check, and that ordering is load-bearing for
      * something outside this class.

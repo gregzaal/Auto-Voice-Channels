@@ -293,6 +293,73 @@ describe('MetricsCollector', () => {
       expect(row?.value).toBe(900);
     });
 
+    /**
+     * The gateway heartbeat round trip, sampled with the other live values.
+     * Keyed by instance for the reason rss is: a sum of two machines' ping is
+     * nobody's ping.
+     */
+    it('records the highest gateway ping in the bucket, keyed by instance', async () => {
+      let ping = 40;
+      const h = harness({ readGatewayPing: () => ping });
+      h.collector.sampleTick();
+      ping = 180;
+      h.collector.sampleTick();
+      ping = 60;
+      h.collector.sampleTick();
+      await h.collector.tick();
+      expect(lastValue(h.writes, METRICS.GATEWAY_PING_PEAK, 'i-1')).toBe(180);
+    });
+
+    /** discord.js reports -1 until a shard has a heartbeat; that is not a latency. */
+    it('records no gateway ping before one exists', async () => {
+      const h = harness({ readGatewayPing: () => -1 });
+      h.collector.sampleTick();
+      await h.collector.tick();
+      expect(lastValue(h.writes, METRICS.GATEWAY_PING_PEAK, 'i-1')).toBeUndefined();
+    });
+
+    /**
+     * The p99 is taken once per flush and the histogram reset, so each flush
+     * contributes the p99 of its own window and the hourly row keeps the worst
+     * window.
+     */
+    it('takes the event-loop delay p99 once per flush and keeps the worst window', async () => {
+      const windows = [12, 85, 30];
+      const take = vi.fn(() => windows.shift());
+      const h = harness({ eventLoopDelay: { takeP99Ms: take } });
+      await h.collector.tick();
+      await h.collector.tick();
+      await h.collector.tick();
+      expect(take).toHaveBeenCalledTimes(3);
+      expect(lastValue(h.writes, METRICS.EVENT_LOOP_DELAY_P99_PEAK, 'i-1')).toBe(85);
+    });
+
+    it('takes a last event-loop window on the final flush', async () => {
+      const take = vi.fn(() => 42);
+      const h = harness({ eventLoopDelay: { takeP99Ms: take } });
+      await h.collector.stop();
+      expect(take).toHaveBeenCalledTimes(1);
+      expect(lastValue(h.writes, METRICS.EVENT_LOOP_DELAY_P99_PEAK, 'i-1')).toBe(42);
+    });
+
+    /** A broken reader costs that one number, never the flush. */
+    it('flushes the rest when a contention reader throws', async () => {
+      const h = harness({
+        readGatewayPing: () => {
+          throw new Error('no client');
+        },
+        eventLoopDelay: {
+          takeP99Ms: () => {
+            throw new Error('no histogram');
+          },
+        },
+      });
+      h.collector.increment(METRICS.ROOMS_CREATED);
+      h.collector.sampleTick();
+      await h.collector.tick();
+      expect(lastValue(h.writes, METRICS.ROOMS_CREATED)).toBe(1);
+    });
+
     it('keeps the highest rss in the bucket, not the latest', async () => {
       let rss = 500;
       const h = harness({ readRss: () => rss });

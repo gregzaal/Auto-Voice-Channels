@@ -175,3 +175,28 @@ describe('resolution', () => {
     expect(metricResolution(METRICS.ROOMS_CREATED_BY_GUILD)).toBe('daily');
   });
 });
+
+/**
+ * The two contention signals for a host that reports no steal. Per machine, so
+ * keyed by instance for the reason `process.rss_peak` is: both aggregations sum
+ * across instances before summarising, and a sum of two machines' worst ping is
+ * nobody's ping.
+ */
+describe('contention metrics', () => {
+  it.each([METRICS.GATEWAY_PING_PEAK, METRICS.EVENT_LOOP_DELAY_P99_PEAK])(
+    '%s is a per-instance peak',
+    (name) => {
+      expect(metricDefinition(name)).toMatchObject({
+        kind: 'peak',
+        scope: 'fleet',
+        dimension: 'instance id',
+      });
+      expect(metricResolution(name)).toBe('hourly');
+    },
+  );
+
+  it('uses the names the operations alerts refer to', () => {
+    expect(METRICS.GATEWAY_PING_PEAK).toBe('gateway.ping_peak');
+    expect(METRICS.EVENT_LOOP_DELAY_P99_PEAK).toBe('process.event_loop_delay_p99_peak');
+  });
+});

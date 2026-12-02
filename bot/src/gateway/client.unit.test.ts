@@ -25,4 +25,12 @@ describe('buildGatewayClient', () => {
     expect(activity?.state).toContain('auto-voice.io');
     expect(activity?.state).toContain('/setup');
   });
+
+  /**
+   * Every invalid request (401, 403, 429) is an event, so the counter in
+   * `runtime/invalidRequests.ts` sees each one. The default, 0, emits none.
+   */
+  it('warns on every invalid REST request', () => {
+    expect(client.options.rest?.invalidRequestWarningInterval).toBe(1);
+  });
 });

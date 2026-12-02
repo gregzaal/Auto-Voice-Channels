@@ -45,7 +45,16 @@ import { RuntimeCreationGate } from './runtime/creationGate.js';
 import { ShardLeaseManager } from './runtime/shardLeaseManager.js';
 import { runIdle } from './runtime/idle.js';
 import { PgIdentifyThrottler } from './runtime/identifyThrottler.js';
-import { installShutdown } from './runtime/shutdown.js';
+import {
+  drainBeforeHandler,
+  installShutdown,
+  SELF_DRAIN_DEADLINE_MS,
+  type BootResources,
+  type ShutdownHandler,
+} from './runtime/shutdown.js';
+import { passFence } from './runtime/fenceBoot.js';
+import { EventLoopDelay } from './runtime/eventLoopDelay.js';
+import { InvalidRequestCounter } from './runtime/invalidRequests.js';
 import { AlertScheduler } from './runtime/alertScheduler.js';
 import { GatewaySupervisor } from './runtime/gatewaySupervisor.js';
 import { connectGateway } from './runtime/gatewayLogin.js';
@@ -138,6 +147,63 @@ async function main(): Promise<void> {
     onPoolError: (err) => logger.warn({ err }, 'idle database client errored, pool discarded it'),
   });
 
+  // Populated once the shutdown handler is installed; lets the lease-loss reaction
+  // and a fence stand-down reuse the graceful-drain path. Until then a lease-loss
+  // falls back to exit(1) and a stand-down to exit(0).
+  const shutdown: { request?: ShutdownHandler } = {};
+  /**
+   * The lease manager's alert sink, filled in once the Discord client exists:
+   * the reporter needs a client to post with, and the client needs the lease
+   * manager to know which shards to connect. A condition raised before the
+   * reporter is built is logged and not reported, which only covers the
+   * boot-time claim.
+   */
+  const opsReport: {
+    report?: (kind: string, message: string, context: Record<string, unknown>) => void;
+  } = {};
+
+  /**
+   * The fence, before migrations and before the gateway logs in. Unconfigured
+   * (every self-host) this returns at once and does nothing. Configured, it
+   * holds boot until the marker names this node and the database accepts
+   * writes: a standby's or an old primary's database must not be migrated, and
+   * slash commands are handled whether or not leases are proven, so a fenced
+   * process must never reach `client.login()`.
+   */
+  const fence = await passFence({ config, logger, pool, closeDb });
+  /**
+   * What boot has built so far, for a stand-down that lands before the drain
+   * handler exists. Filled in as each piece is constructed.
+   */
+  const bootResources: BootResources = { logger };
+  /** Set once a mid-boot stand-down has begun, so boot does not carry on past it. */
+  const earlyStandDown = { started: false };
+  /**
+   * Watching from here on, with no blind window: a marker naming another node
+   * stands the process down through the same drain a SIGTERM uses (stop new
+   * work, drain guild queues, destroy the gateway, release leases) and exits 0,
+   * which an `on-failure` restart policy does not restart.
+   *
+   * Before the drain handler exists, boot may already be in gateway login with
+   * ready shards handling commands, so it runs the boot-time subset of the
+   * drain instead, bounded by the same deadline, and exits 0 either way.
+   */
+  fence?.startMonitoring({
+    report: (kind, message, context) => opsReport.report?.(kind, message, context),
+    onStandDown: () => {
+      if (shutdown.request) {
+        shutdown.request('fence-stand-down', 0, { selfInitiated: true });
+        return;
+      }
+      if (earlyStandDown.started) return;
+      earlyStandDown.started = true;
+      logger.info('standing down mid-boot, before the drain handler exists');
+      // Ref'd on purpose, like the full drain's deadline: it is the exit guarantee.
+      setTimeout(() => process.exit(0), SELF_DRAIN_DEADLINE_MS);
+      void drainBeforeHandler(bootResources).finally(() => process.exit(0));
+    },
+  });
+
   let dbStatus: SubsystemStatus = 'unknown';
   /**
    * Last gateway limits seen, for the supervisor's identify-budget guard.
@@ -196,19 +262,6 @@ async function main(): Promise<void> {
   }
 
   const leaseRepo = new ShardLeaseRepository(db, config.fleet);
-  // Populated once the shutdown handler is installed; lets the lease-loss reaction
-  // reuse the graceful-drain path. Until then a lease-loss falls back to exit(1).
-  const shutdown: { request?: (reason: string, exitCode: number) => void } = {};
-  /**
-   * The lease manager's alert sink, filled in once the Discord client exists:
-   * the reporter needs a client to post with, and the client needs the lease
-   * manager to know which shards to connect. A condition raised before the
-   * reporter is built is logged and not reported, which only covers the
-   * boot-time claim.
-   */
-  const opsReport: {
-    report?: (kind: string, message: string, context: Record<string, unknown>) => void;
-  } = {};
   /**
    * The flags repository, for readers built before it exists.
    *
@@ -237,6 +290,7 @@ async function main(): Promise<void> {
     },
     report: (kind, message, context) => opsReport.report?.(kind, message, context),
   });
+  bootResources.leaseManager = leaseManager;
 
   /**
    * The dispatcher's error sink, filled in once the metrics collector exists.
@@ -297,10 +351,13 @@ async function main(): Promise<void> {
       );
     },
   });
+  bootResources.dispatcher = dispatcher;
 
   // Boot-time claim retries across the lease-expiry window so a replacement
   // instance reliably picks up a dead peer's orphaned shards.
   const claimed = await leaseManager.claimWithRetry();
+  // A mid-boot stand-down owns the exit from here; boot must not carry on past it.
+  if (earlyStandDown.started) return new Promise<never>(() => {});
 
   /**
    * A surplus machine, including one created ahead of a scaling config change,
@@ -311,7 +368,7 @@ async function main(): Promise<void> {
    * there is no cheap partial bring-up - idle instead, without building one.
    */
   if (claimed.length === 0) {
-    await runIdle({ config, logger, leaseManager, pool, closeDb });
+    await runIdle({ config, logger, leaseManager, pool, closeDb, fence });
     return;
   }
 
@@ -360,6 +417,23 @@ async function main(): Promise<void> {
     shardIds: leaseManager.ownedShards,
     buildIdentifyThrottler: () => identifyThrottler,
   });
+  bootResources.client = client;
+  /**
+   * Discord's invalid-request allowance is per IP and shared by every process on
+   * the address, so each one logs its own count per ten minutes. Counts this
+   * client's REST traffic, which is nearly all of it; the short-lived REST
+   * clients for command registration and the boot-time gateway lookup are not
+   * included. The window timer is unref'd and stopped by the drain.
+   */
+  const invalidRequests = new InvalidRequestCounter({ logger });
+  invalidRequests.attach(client.rest);
+  invalidRequests.start();
+  /**
+   * Read and reset by the metrics collector once per flush, and stopped by the
+   * drain after the final flush has read it. Started with the collector's
+   * timers, after login, so the first window does not carry boot's own load.
+   */
+  const eventLoopDelay = new EventLoopDelay();
   const autoChannels = new AutoChannelRepository(db, config.fleet);
   const secondaries = new SecondaryChannelRepository(db, config.fleet);
   const managed = new ManagedChannelRepository(db, config.fleet);
@@ -1006,6 +1080,15 @@ async function main(): Promise<void> {
       queueDepth: dispatcher.totalDepth(),
       trippedCircuits: dispatcher.trippedCount(),
     }),
+    /**
+     * The slowest shard's heartbeat round trip, not `client.ws.ping` (what
+     * `/diagnostics` reports as `gatewayPingMs`): that is the average across
+     * shards, counting a shard with no heartbeat yet as -1, so on a
+     * multi-shard instance it understates the worst one. -1 when no shard has
+     * a heartbeat, which the collector skips.
+     */
+    readGatewayPing: () => Math.max(-1, ...client.ws.shards.map((shard) => shard.ping)),
+    eventLoopDelay,
     report: (kind, message, context) => errorReporter.report(kind, message, context),
     /**
      * Polled on the flush tick (5 minutes), not the sample tick (30 seconds):
@@ -1578,6 +1661,9 @@ async function main(): Promise<void> {
         wordFilter: {
           disabled: runtimeFlags[RUNTIME_FLAGS.WORD_FILTER_DISABLED] === true,
         },
+        /** `{ configured: false }` without a fence, which is every self-host. */
+        fence: fence ? { ...fence.stats } : { configured: false },
+        invalidRequests: { ...invalidRequests.stats },
       };
     },
   });
@@ -1679,6 +1765,9 @@ async function main(): Promise<void> {
    * rejecting into `process.exit(1)` and Fly's finite restart budget.
    */
   const gatewayRetries = new AbortController();
+  bootResources.stopGatewayLogin = () => gatewayRetries.abort();
+  // A stand-down that began before this point owns the exit; do not log in.
+  if (earlyStandDown.started) return new Promise<never>(() => {});
   const gatewayOutcome = await connectGateway({
     login: () => client.login(config.discordToken),
     hasConnected: () => client.isReady(),
@@ -1697,6 +1786,8 @@ async function main(): Promise<void> {
     report: (kind, message, context) => errorReporter.report(kind, message, context),
   });
 
+  // Login returns early when a mid-boot stand-down aborts it; that drain owns the exit.
+  if (earlyStandDown.started) return new Promise<never>(() => {});
   logger.info({ claimedShards: claimed, gateway: gatewayOutcome }, 'bot ready');
 
   shutdown.request = installShutdown({
@@ -1724,6 +1815,9 @@ async function main(): Promise<void> {
     topggScheduler,
     entitlementGate,
     gatewaySupervisor,
+    fence,
+    invalidRequests,
+    eventLoopDelay,
     // Ends any in-flight gateway retry, so one cannot re-identify every shard
     // in the middle of the drain that is tearing the client down.
     stopGatewayLogin: () => gatewayRetries.abort(),
@@ -1751,6 +1845,7 @@ async function main(): Promise<void> {
    * (`hydrate` already ran, much earlier, before the gateway connected.)
    */
   metricsCollector.start();
+  eventLoopDelay.start();
   /**
    * Started here for the opposite reason to the others: the drain STOPS it
    * first, before anything is torn down, so a deploy never pages about a

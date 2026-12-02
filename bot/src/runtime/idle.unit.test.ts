@@ -156,3 +156,57 @@ describe('idleDrain', () => {
     ).resolves.toBeUndefined();
   });
 });
+
+describe('runIdle with a fence', () => {
+  /**
+   * An idle instance holds no shards, but it still holds a database connection
+   * and a lease heartbeat against a database that may no longer be the
+   * primary's. It stands down like any other process: drain, then exit 0.
+   */
+  it('stands down on the fence, draining before it exits 0', async () => {
+    const order: string[] = [];
+    let standDown: (() => void) | undefined;
+    const fence = {
+      startMonitoring: vi.fn((handlers: { onStandDown?: () => void }) => {
+        standDown = handlers.onStandDown;
+      }),
+      stop: vi.fn(() => order.push('fence.stop')),
+      stats: { configured: true, state: 'serving' },
+    };
+    const leaseManager = {
+      startHeartbeat: vi.fn(),
+      releaseAll: vi.fn(async () => {
+        order.push('releaseAll');
+      }),
+    } as unknown as ShardLeaseManager;
+    const exit = vi.spyOn(process, 'exit').mockImplementation(((code: number) => {
+      order.push(`exit:${code}`);
+    }) as never);
+
+    const { health } = await runIdle({
+      config: fakeConfig(),
+      logger: fakeLogger(),
+      leaseManager,
+      pool: { query: vi.fn(async () => ({})) },
+      closeDb: async () => {
+        order.push('closeDb');
+      },
+      fence,
+    });
+    const diag = (await (
+      await fetch(`http://127.0.0.1:${String(health.boundPort)}/diagnostics`)
+    ).json()) as { fence?: unknown };
+    expect(diag.fence).toEqual({ configured: true, state: 'serving' });
+
+    expect(fence.startMonitoring).toHaveBeenCalledTimes(1);
+    standDown?.();
+    await vi.waitFor(() => expect(order.at(-1)).toBe('exit:0'));
+    expect(order).toEqual(['fence.stop', 'releaseAll', 'closeDb', 'exit:0']);
+
+    // The signal listeners are still armed; consume them as a no-op.
+    process.emit('SIGINT');
+    process.emit('SIGTERM');
+    await new Promise((r) => setTimeout(r, 0));
+    exit.mockRestore();
+  });
+});

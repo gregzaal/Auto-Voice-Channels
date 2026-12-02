@@ -278,3 +278,73 @@ describe('supporter roles', () => {
     ).toThrow(/snowflake/);
   });
 });
+
+describe('fence', () => {
+  const FENCE: NodeJS.ProcessEnv = {
+    FENCE_S3_ENDPOINT: 'https://s3.example.com',
+    FENCE_S3_REGION: 'us-west-002',
+    FENCE_S3_BUCKET: 'fence-bucket',
+    FENCE_S3_ACCESS_KEY_ID: 'key-id',
+    FENCE_S3_SECRET_ACCESS_KEY: 'secret',
+    FENCE_OBJECT_KEY: 'active.json',
+    FENCE_NODE: 'node-a',
+  };
+
+  /** Off unless somebody asks for it, so a self-hoster's `docker compose up` is unchanged. */
+  it('is undefined when nothing is set', () => {
+    expect(loadConfig(baseEnv).fence).toBeUndefined();
+  });
+
+  it('stays off for the documented self-host env, blanks included', () => {
+    const blanks = Object.fromEntries(Object.keys(FENCE).map((k) => [k, '']));
+    expect(loadConfig({ ...baseEnv, ...blanks, FENCE_ASSUME_ACTIVE: '' }).fence).toBeUndefined();
+  });
+
+  it('parses a configured group with its defaults', () => {
+    const fence = loadConfig({ ...baseEnv, ...FENCE }).fence;
+    expect(fence).toEqual({
+      endpoint: 'https://s3.example.com',
+      region: 'us-west-002',
+      bucket: 'fence-bucket',
+      accessKeyId: 'key-id',
+      secretAccessKey: 'secret',
+      objectKey: 'active.json',
+      node: 'node-a',
+      intervalMs: 15_000,
+      assumeActive: false,
+    });
+  });
+
+  it('reads the interval and the override', () => {
+    const fence = loadConfig({
+      ...baseEnv,
+      ...FENCE,
+      FENCE_INTERVAL_MS: '30000',
+      FENCE_ASSUME_ACTIVE: '1',
+    }).fence;
+    expect(fence?.intervalMs).toBe(30_000);
+    expect(fence?.assumeActive).toBe(true);
+  });
+
+  /**
+   * All-or-nothing by shape, like the backup group. A half-set fence that
+   * silently switched itself off would leave a box able to serve without ever
+   * checking which box is primary.
+   */
+  it.each(Object.keys(FENCE))('rejects a group missing %s', (missing) => {
+    const env = { ...baseEnv, ...FENCE };
+    delete env[missing];
+    expect(() => loadConfig(env)).toThrow(ConfigError);
+  });
+
+  /** An override with nothing to override is a misconfiguration, not a no-op. */
+  it('rejects the override on its own', () => {
+    expect(() => loadConfig({ ...baseEnv, FENCE_ASSUME_ACTIVE: '1' })).toThrow(ConfigError);
+  });
+
+  it('rejects an interval under a second', () => {
+    expect(() => loadConfig({ ...baseEnv, ...FENCE, FENCE_INTERVAL_MS: '500' })).toThrow(
+      ConfigError,
+    );
+  });
+});

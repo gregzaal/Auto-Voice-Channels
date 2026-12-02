@@ -185,6 +185,10 @@ export const METRICS = {
   CIRCUITS_TRIPPED_PEAK: 'circuits.tripped.peak',
   /** Highest resident set size seen in the bucket, keyed by instance. */
   PROCESS_RSS_PEAK: 'process.rss_peak',
+  /** Highest gateway heartbeat round trip seen in the bucket, keyed by instance. */
+  GATEWAY_PING_PEAK: 'gateway.ping_peak',
+  /** Worst per-flush p99 event-loop delay seen in the bucket, keyed by instance. */
+  EVENT_LOOP_DELAY_P99_PEAK: 'process.event_loop_delay_p99_peak',
 
   // -- Per fleet, polled from Discord and written straight through -----------
   // Facts about the APPLICATION, not about a machine, so every instance polls
@@ -373,6 +377,29 @@ const DEFINITIONS: Record<MetricName, MetricDefinition> = {
     scope: 'fleet',
     dimension: 'instance id',
     describe: 'Peak resident set size in bytes, per instance.',
+  },
+  /**
+   * The two contention signals, keyed by instance for the reason above: a sum
+   * of two machines' worst latency is nobody's latency.
+   *
+   * They exist for hosts that report no CPU steal, where a noisy neighbour shows
+   * up only as this process running late. Gateway ping is Discord's heartbeat
+   * round trip, which includes the time this process takes to notice the ACK;
+   * event-loop delay is how late a 10ms timer fires, measured directly.
+   */
+  [METRICS.GATEWAY_PING_PEAK]: {
+    kind: 'peak',
+    scope: 'fleet',
+    dimension: 'instance id',
+    describe:
+      "Highest gateway heartbeat round trip of the instance's slowest shard, in milliseconds.",
+  },
+  [METRICS.EVENT_LOOP_DELAY_P99_PEAK]: {
+    kind: 'peak',
+    scope: 'fleet',
+    dimension: 'instance id',
+    describe:
+      'Worst p99 event-loop delay in milliseconds over any five-minute window, per instance.',
   },
 
   /**

@@ -254,6 +254,42 @@ export const configSchema = z
       .optional(),
 
     /**
+     * The fence, optional and **all-or-nothing** like the backup group.
+     *
+     * For a deployment that keeps a standby copy of the whole stack on a second
+     * machine with its own database. One small JSON object in S3-compatible
+     * storage names which machine is primary
+     * (`{"active":"<node>","epoch":<int>}`), and a process serves only while
+     * that object names its own `node` (see `bot/src/runtime/fence.ts`). Leases
+     * cannot do this job across two databases: after a promotion each machine's
+     * processes prove their leases against their own copy.
+     *
+     * Absent unless a `FENCE_*` var is set, and absent changes nothing at all,
+     * which is every single-machine self-host.
+     */
+    fence: z
+      .object({
+        endpoint: z.string().url(),
+        region: z.string().min(1),
+        bucket: z.string().min(1),
+        accessKeyId: z.string().min(1),
+        secretAccessKey: z.string().min(1),
+        /** The marker object's key in the bucket. */
+        objectKey: z.string().min(1),
+        /** This machine's name as the marker spells it. */
+        node: z.string().min(1),
+        /** How often a serving process re-reads the marker. */
+        intervalMs: z.coerce.number().int().min(1_000).default(15_000),
+        /**
+         * Skip the marker condition at boot and never stand down on it, for a
+         * failover during a storage outage once an operator has proven the
+         * other machine is off. The database must still accept writes.
+         */
+        assumeActive: booleanish.default(false),
+      })
+      .optional(),
+
+    /**
      * Supporter roles in the support guild, optional and hosted-only in
      * practice.
      *
@@ -474,7 +510,43 @@ function envToInput(env: NodeJS.ProcessEnv): Record<string, unknown> {
     logLevel: e.LOG_LEVEL,
     nodeEnv: e.NODE_ENV,
     backup: backupInput(e),
+    fence: fenceInput(e),
     supporterRoles: supporterRolesInput(e),
+  };
+}
+
+/**
+ * The fence group, or `undefined` when nobody has configured one.
+ *
+ * Same shape-driven all-or-nothing as {@link backupInput}, and for a sharper
+ * reason: a typo'd fence key that quietly switched the fence off would let a
+ * standby machine serve without ever asking which machine is primary.
+ * `FENCE_ASSUME_ACTIVE` counts as configuring it, so the override on its own
+ * fails the boot rather than overriding nothing.
+ */
+function fenceInput(e: NodeJS.ProcessEnv): Record<string, unknown> | undefined {
+  const keys = [
+    'FENCE_S3_ENDPOINT',
+    'FENCE_S3_REGION',
+    'FENCE_S3_BUCKET',
+    'FENCE_S3_ACCESS_KEY_ID',
+    'FENCE_S3_SECRET_ACCESS_KEY',
+    'FENCE_OBJECT_KEY',
+    'FENCE_NODE',
+    'FENCE_INTERVAL_MS',
+    'FENCE_ASSUME_ACTIVE',
+  ] as const;
+  if (!keys.some((k) => e[k] !== undefined)) return undefined;
+  return {
+    endpoint: e.FENCE_S3_ENDPOINT,
+    region: e.FENCE_S3_REGION,
+    bucket: e.FENCE_S3_BUCKET,
+    accessKeyId: e.FENCE_S3_ACCESS_KEY_ID,
+    secretAccessKey: e.FENCE_S3_SECRET_ACCESS_KEY,
+    objectKey: e.FENCE_OBJECT_KEY,
+    node: e.FENCE_NODE,
+    intervalMs: e.FENCE_INTERVAL_MS,
+    assumeActive: e.FENCE_ASSUME_ACTIVE,
   };
 }
 

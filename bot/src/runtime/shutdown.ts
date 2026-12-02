@@ -49,6 +49,12 @@ export interface ShutdownDeps {
    * self-host path need not supply one.
    */
   stopGatewayLogin?: (() => void) | undefined;
+  /** Absent without a fence configured. Its marker checks stop first. */
+  fence?: { stop: () => void } | undefined;
+  /** The invalid-request counter's window timer. */
+  invalidRequests?: { stop: () => void } | undefined;
+  /** The event-loop histogram, stopped after the final metrics flush has read it. */
+  eventLoopDelay?: { stop: () => void } | undefined;
   /** Always present: the collector runs on self-host too. */
   metricsCollector: MetricsCollector;
   entitlementGate: EntitlementGate;
@@ -77,6 +83,13 @@ export async function gracefulDrain(deps: ShutdownDeps): Promise<void> {
    * designed.
    */
   await deps.alertScheduler.stop();
+  /**
+   * The fence's marker checks stop with the watcher. During a stand-down they
+   * have already stopped themselves; during any other drain a check landing
+   * mid-drain could only start a second one.
+   */
+  deps.fence?.stop();
+  deps.invalidRequests?.stop();
   /**
    * Stopped with the watcher, and for a sharper version of the same reason.
    *
@@ -127,6 +140,7 @@ export async function gracefulDrain(deps: ShutdownDeps): Promise<void> {
    * a random one.
    */
   await deps.metricsCollector.stop();
+  deps.eventLoopDelay?.stop();
   /**
    * The gateway is destroyed BEFORE leases are released, not after.
    *
@@ -173,21 +187,35 @@ export async function gracefulDrain(deps: ShutdownDeps): Promise<void> {
  */
 export const SELF_DRAIN_DEADLINE_MS = 30_000;
 
-export function installShutdown(deps: ShutdownDeps): (reason: string, exitCode: number) => void {
+/**
+ * How a drain was asked for. `selfInitiated` marks a drain this process started
+ * for a reason of its own that exits 0 (a fence stand-down): it gets the same
+ * deadline as the non-zero self-initiated drains, and keeps its exit code even
+ * when the drain fails, because a stood-down process must not be restarted.
+ */
+export interface DrainRequest {
+  selfInitiated?: boolean;
+}
+
+export type ShutdownHandler = (reason: string, exitCode: number, request?: DrainRequest) => void;
+
+export function installShutdown(deps: ShutdownDeps): ShutdownHandler {
   let shuttingDown = false;
-  const handler = (reason: string, exitCode = 0): void => {
+  const handler = (reason: string, exitCode = 0, request: DrainRequest = {}): void => {
     if (shuttingDown) return;
     shuttingDown = true;
     deps.logger.info({ reason, exitCode }, 'shutting down (graceful drain)');
+    const selfInitiated = exitCode !== 0 || request.selfInitiated === true;
     /**
-     * Armed only for a non-zero exit, which is exactly the set Fly did not ask
-     * for and is therefore not policing. A SIGTERM drain keeps the existing
-     * behaviour, because Fly's own timer already guarantees the exit and cutting
-     * a deploy's drain shorter than `kill_timeout` would lose work Fly was
-     * willing to wait for.
+     * Armed only for a drain this process started itself, which is exactly the
+     * set Fly did not ask for and is therefore not policing. A SIGTERM drain
+     * keeps the existing behaviour, because Fly's own timer already guarantees
+     * the exit and cutting a deploy's drain shorter than `kill_timeout` would
+     * lose work Fly was willing to wait for.
      */
-    if (exitCode !== 0) {
-      const deadline = setTimeout(() => {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    if (selfInitiated) {
+      deadline = setTimeout(() => {
         deps.logger.error(
           { reason, deadlineMs: SELF_DRAIN_DEADLINE_MS },
           'drain did not finish in time, exiting anyway',
@@ -201,20 +229,61 @@ export function installShutdown(deps: ShutdownDeps): (reason: string, exitCode: 
        * `on-failure` policy does not restart. The wrong exit code on a failover
        * path is the one outcome worse than a slow one.
        */
-      void deadline;
     }
+    // Cleared once the drain settles: the exit below is the guarantee from there.
     void gracefulDrain(deps).then(
       () => {
+        clearTimeout(deadline);
         deps.logger.info('shutdown complete');
         process.exit(exitCode);
       },
       (err: unknown) => {
+        clearTimeout(deadline);
         deps.logger.error({ err }, 'error during shutdown');
-        process.exit(1);
+        process.exit(request.selfInitiated === true ? exitCode : 1);
       },
     );
   };
   process.once('SIGINT', () => handler('SIGINT', 0));
   process.once('SIGTERM', () => handler('SIGTERM', 0));
   return handler;
+}
+
+/** What boot has built so far, for a stand-down before the drain handler exists. */
+export interface BootResources {
+  stopGatewayLogin?: (() => void) | undefined;
+  client?: { removeAllListeners: () => unknown; destroy: () => Promise<void> } | undefined;
+  dispatcher?: { drainAll: () => Promise<void> } | undefined;
+  leaseManager?: { releaseAll: () => Promise<unknown> } | undefined;
+  logger: Logger;
+}
+
+/**
+ * The part of {@link gracefulDrain} that matters for a fence stand-down landing
+ * mid-boot, before {@link installShutdown} has run.
+ *
+ * Boot can sit in gateway login for a long time, and shards that are already
+ * ready handle commands and voice events meanwhile, so "nothing to drain yet"
+ * is not true. This stops login, drains the guild queues, destroys the gateway
+ * and only then releases the leases, in the full drain's order. Each step is
+ * optional because boot may not have built it yet, and each contains its own
+ * failure so a later step still runs. Never rejects; the caller bounds it and
+ * exits.
+ */
+export async function drainBeforeHandler(parts: BootResources): Promise<void> {
+  const step = async (label: string, fn: () => unknown): Promise<void> => {
+    try {
+      await fn();
+    } catch (err) {
+      parts.logger.warn({ err, step: label }, 'early drain step failed');
+    }
+  };
+  if (parts.stopGatewayLogin) await step('stopGatewayLogin', parts.stopGatewayLogin);
+  const client = parts.client;
+  if (client) await step('removeAllListeners', () => client.removeAllListeners());
+  const dispatcher = parts.dispatcher;
+  if (dispatcher) await step('drainAll', () => dispatcher.drainAll());
+  if (client) await step('client.destroy', () => client.destroy());
+  const leaseManager = parts.leaseManager;
+  if (leaseManager) await step('releaseAll', () => leaseManager.releaseAll());
 }
