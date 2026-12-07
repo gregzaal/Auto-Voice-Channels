@@ -4077,10 +4077,9 @@ Already subscribed? Add the new server ` +
     if (!interaction.deferred && !interaction.replied) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     }
+    let result: CommandResult;
     try {
-      const result = await run(guildId, name, task);
-      await interaction.editReply({ content: formatResult(result), components: [] });
-      followUpLater(interaction, result.later);
+      result = await run(guildId, name, task);
     } catch (err) {
       /**
        * Caught here rather than in `route` because the interaction is already
@@ -4096,13 +4095,44 @@ Already subscribed? Add the new server ` +
        */
       deps.logger.warn({ err, guildId, name }, 'control panel action failed');
       deps.reportError?.('Control panel action failed', { guildId, name, error: err });
-      await interaction.editReply({
-        content:
-          `⚠️ I couldn't do that: ${describeError(err)}. If this keeps happening, AVC may be ` +
+      await editPanelReply(
+        interaction,
+        name,
+        `⚠️ I couldn't do that: ${describeError(err)}. If this keeps happening, AVC may be ` +
           'backing off in this server after repeated errors, which usually clears on its own ' +
           'within a few minutes.',
-        components: [],
-      });
+      );
+      return;
+    }
+    await editPanelReply(interaction, name, formatResult(result));
+    followUpLater(interaction, result.later);
+  }
+
+  /**
+   * Edits the member's private "thinking" reply with the answer, and lets it go quietly when that
+   * reply no longer exists.
+   *
+   * The action has already happened by then. A member can dismiss the reply while the action waits
+   * on the channel's rate limit, and then the edit fails with `Unknown Message` (10008), or with
+   * `Unknown interaction` (10062) once the token is gone. Those used to fall into the action's own
+   * catch in {@link replyPanelResult}, which reported a successful action to #admin as a failed one and told the
+   * member "I couldn't do that" about something it had done. Nobody is left to read the answer, so
+   * it is logged and dropped. Any other failure still throws to `route`, which reports it.
+   */
+  async function editPanelReply(
+    interaction: ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction,
+    name: string,
+    content: string,
+  ): Promise<void> {
+    try {
+      await interaction.editReply({ content, components: [] });
+    } catch (err) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined;
+      if (code !== 10008 && code !== 10062) throw err;
+      deps.logger.info(
+        { guildId: interaction.guildId, name, code },
+        'panel answer not delivered: the reply is gone',
+      );
     }
   }
 

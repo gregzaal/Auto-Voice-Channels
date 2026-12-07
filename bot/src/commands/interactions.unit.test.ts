@@ -3581,6 +3581,41 @@ describe('registerInteractionHandler (room control panel)', () => {
     expect(env.reportError).toHaveBeenCalled();
   });
 
+  /**
+   * The action is done by the time the answer is sent. A member who dismissed the private reply
+   * while the action waited on the channel's rate limit leaves nothing to edit, and that used to
+   * be reported to #admin as a failed action and answered with "I couldn't do that".
+   */
+  it.each([10008, 10062])('drops the answer quietly when the reply is gone (%i)', async (code) => {
+    const p = privacy();
+    const env = setup({ privacy: p as never, voiceCommands: voiceCommands() as never });
+    dispose = env.dispose;
+    const { interaction, editReply } = fakeInteraction({
+      kind: 'button',
+      customId: controlPanelId('unlock', 'room-9'),
+    });
+    editReply.mockRejectedValue(Object.assign(new Error('Unknown Message'), { code }));
+    env.client.emit('interactionCreate', interaction);
+    await flush();
+    expect(p.makePublic).toHaveBeenCalled();
+    expect(editReply).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(editReply.mock.calls)).not.toContain("couldn't do that");
+    expect(env.reportError).not.toHaveBeenCalled();
+  });
+
+  it('still reports an answer that fails for another reason', async () => {
+    const env = setup({ privacy: privacy() as never, voiceCommands: voiceCommands() as never });
+    dispose = env.dispose;
+    const { interaction, editReply } = fakeInteraction({
+      kind: 'button',
+      customId: controlPanelId('unlock', 'room-9'),
+    });
+    editReply.mockRejectedValue(Object.assign(new Error('Missing Access'), { code: 50001 }));
+    env.client.emit('interactionCreate', interaction);
+    await flush();
+    expect(env.reportError).toHaveBeenCalled();
+  });
+
   it('opens the limit modal without deferring, prefilled from the live limit', async () => {
     const env = setup({ feature: feature() as never, voiceCommands: voiceCommands() as never });
     dispose = env.dispose;
