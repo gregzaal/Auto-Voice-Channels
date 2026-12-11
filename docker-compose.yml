@@ -1,5 +1,5 @@
 # Self-host: bot + Postgres. `docker compose up` and you're running.
-# The same image is used for the scaled hosted service (Fly); only config differs.
+# The same image runs the hosted service, only config differs.
 services:
   postgres:
     # Pinned by digest for reproducible builds (tag: postgres:16-alpine).

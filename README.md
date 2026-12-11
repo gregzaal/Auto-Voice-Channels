@@ -101,7 +101,7 @@ pnpm run test:unit    # business logic only, no Docker needed
 
 [`core/`](./core) holds domain logic, the Drizzle schema, types and validation.
 [`bot/`](./bot) holds the gateway runtime, shard leases, the dispatcher, features
-and ops. [`deploy/fly/`](./deploy/fly) is the hosted service's config.
+and ops.
 
 Postgres is the source of truth, and every state-changing operation is
 idempotent. Coordination uses native Postgres primitives (advisory locks,

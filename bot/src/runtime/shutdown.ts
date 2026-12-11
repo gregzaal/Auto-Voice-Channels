@@ -176,7 +176,7 @@ export async function gracefulDrain(deps: ShutdownDeps): Promise<void> {
  * it does not apply to a drain this process started itself. Those drains are the
  * two failover paths, a lost lease and a dead gateway, and both await work with
  * no timeout of its own: `backupScheduler.stop()` waits for an in-flight dump
- * that `fly.prod.toml` itself notes "can run for minutes", `dispatcher.drainAll()`
+ * that can run for minutes, `dispatcher.drainAll()`
  * has no deadline, and `client.destroy()` is being asked to tear down the very
  * WebSocket that wedged.
  *

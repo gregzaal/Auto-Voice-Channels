@@ -52,8 +52,8 @@ export const configSchema = z
      *
      * Defaults to **true** so a self-hoster never has to set anything to run the
      * full bot. The hosted paid service is the only deployment that runs with
-     * entitlement enforced, and it sets `SELF_HOSTED=false` explicitly (see
-     * `deploy/fly/fly.toml`). Consequence: the hosted fleet MUST keep that
+     * entitlement enforced, and it sets `SELF_HOSTED=false` explicitly.
+     * Consequence: the hosted fleet MUST keep that
      * setting, or it fails open (everyone entitled). That is a deliberate
      * trade-off in favour of self-hosters, who are the common case.
      */
