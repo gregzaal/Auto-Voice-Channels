@@ -7813,3 +7813,223 @@ describe('registerInteractionHandler (blocked words)', () => {
     });
   });
 });
+
+describe('registerInteractionHandler (locale telemetry)', () => {
+  let dispose: (() => void) | undefined;
+  afterEach(() => {
+    dispose?.();
+    dispose = undefined;
+  });
+
+  it('counts the invoking locale and stamps firstCommandLocale when absent', async () => {
+    const countCommandLocale = vi.fn();
+    const recordFirstCommandLocale = vi.fn();
+    const env = setup({
+      guilds: {
+        get: vi.fn().mockResolvedValue({ authStatus: 'active', settings: {} }),
+        isEntitled: vi.fn().mockResolvedValue(true),
+      } as never,
+      countCommandLocale,
+      recordFirstCommandLocale,
+    });
+    dispose = env.dispose;
+
+    const f = fakeInteraction({
+      kind: 'command',
+      commandName: 'ping',
+      locale: 'de',
+    });
+    env.client.emit('interactionCreate', f.interaction);
+    await flush();
+
+    expect(countCommandLocale).toHaveBeenCalledWith('de');
+    expect(recordFirstCommandLocale).toHaveBeenCalledWith('g1', 'de');
+  });
+
+  it('stamps firstCommandLocale when the guild row does not exist yet', async () => {
+    const countCommandLocale = vi.fn();
+    const recordFirstCommandLocale = vi.fn();
+    const env = setup({
+      guilds: {
+        get: vi.fn().mockResolvedValue(undefined),
+        isEntitled: vi.fn().mockResolvedValue(true),
+      } as never,
+      countCommandLocale,
+      recordFirstCommandLocale,
+    });
+    dispose = env.dispose;
+
+    const f = fakeInteraction({
+      kind: 'command',
+      commandName: 'ping',
+      locale: 'ko',
+    });
+    env.client.emit('interactionCreate', f.interaction);
+    await flush();
+
+    expect(countCommandLocale).toHaveBeenCalledWith('ko');
+    expect(recordFirstCommandLocale).toHaveBeenCalledWith('g1', 'ko');
+  });
+
+  it('skips recordFirstCommandLocale when the guild already has one', async () => {
+    const countCommandLocale = vi.fn();
+    const recordFirstCommandLocale = vi.fn();
+    const env = setup({
+      guilds: {
+        get: vi.fn().mockResolvedValue({
+          authStatus: 'active',
+          settings: {},
+          firstCommandLocale: 'ja',
+        }),
+        isEntitled: vi.fn().mockResolvedValue(true),
+      } as never,
+      countCommandLocale,
+      recordFirstCommandLocale,
+    });
+    dispose = env.dispose;
+
+    const f = fakeInteraction({
+      kind: 'command',
+      commandName: 'ping',
+      locale: 'fr',
+    });
+    env.client.emit('interactionCreate', f.interaction);
+    await flush();
+
+    expect(countCommandLocale).toHaveBeenCalledWith('fr');
+    expect(recordFirstCommandLocale).not.toHaveBeenCalled();
+  });
+
+  it('ignores missing or blank interaction locales', async () => {
+    const countCommandLocale = vi.fn();
+    const recordFirstCommandLocale = vi.fn();
+    const env = setup({
+      guilds: {
+        get: vi.fn().mockResolvedValue({ authStatus: 'active', settings: {} }),
+        isEntitled: vi.fn().mockResolvedValue(true),
+      } as never,
+      countCommandLocale,
+      recordFirstCommandLocale,
+    });
+    dispose = env.dispose;
+
+    for (const locale of [undefined, '   ']) {
+      const f = fakeInteraction({ kind: 'command', commandName: 'ping', locale });
+      env.client.emit('interactionCreate', f.interaction);
+      await flush();
+    }
+
+    expect(countCommandLocale).not.toHaveBeenCalled();
+    expect(recordFirstCommandLocale).not.toHaveBeenCalled();
+  });
+
+  it('does not count or stamp locale on non-command interactions', async () => {
+    const countCommandLocale = vi.fn();
+    const recordFirstCommandLocale = vi.fn();
+    const env = setup({
+      guilds: {
+        get: vi.fn().mockResolvedValue({ authStatus: 'active', settings: {} }),
+        isEntitled: vi.fn().mockResolvedValue(true),
+      } as never,
+      countCommandLocale,
+      recordFirstCommandLocale,
+    });
+    dispose = env.dispose;
+
+    const f = fakeInteraction({
+      kind: 'button',
+      customId: 'avc:setup:close',
+      locale: 'es-ES',
+    });
+    env.client.emit('interactionCreate', f.interaction);
+    await flush();
+
+    expect(countCommandLocale).not.toHaveBeenCalled();
+    expect(recordFirstCommandLocale).not.toHaveBeenCalled();
+  });
+
+  it('does not count or stamp locale in a blocked guild', async () => {
+    const countCommandLocale = vi.fn();
+    const recordFirstCommandLocale = vi.fn();
+    const env = setup({
+      guilds: {
+        get: vi.fn().mockResolvedValue({ authStatus: 'blocked', settings: {} }),
+        isEntitled: vi.fn().mockResolvedValue(false),
+      } as never,
+      countCommandLocale,
+      recordFirstCommandLocale,
+    });
+    dispose = env.dispose;
+
+    const f = fakeInteraction({
+      kind: 'command',
+      commandName: 'ping',
+      locale: 'ru',
+    });
+    env.client.emit('interactionCreate', f.interaction);
+    await flush();
+
+    expect(countCommandLocale).not.toHaveBeenCalled();
+    expect(recordFirstCommandLocale).not.toHaveBeenCalled();
+  });
+
+  it('does not count or stamp locale on a hard-gated command', async () => {
+    const countCommandLocale = vi.fn();
+    const recordFirstCommandLocale = vi.fn();
+    const env = setup({
+      selfHosted: false,
+      guilds: {
+        get: vi.fn().mockResolvedValue({
+          authStatus: 'expired',
+          settings: {},
+        }),
+        isEntitled: vi.fn().mockResolvedValue(false),
+      } as never,
+      countCommandLocale,
+      recordFirstCommandLocale,
+    });
+    dispose = env.dispose;
+
+    const f = fakeInteraction({
+      kind: 'command',
+      commandName: 'limit',
+      locale: 'tr',
+    });
+    env.client.emit('interactionCreate', f.interaction);
+    await flush();
+
+    expect(countCommandLocale).not.toHaveBeenCalled();
+    expect(recordFirstCommandLocale).not.toHaveBeenCalled();
+  });
+
+  it('does not count or stamp locale on a /restrict-refused command', async () => {
+    const deniedUser = '111111111111111111';
+    const countCommandLocale = vi.fn();
+    const recordFirstCommandLocale = vi.fn();
+    const env = setup({
+      guilds: {
+        get: vi.fn().mockResolvedValue({
+          authStatus: 'active',
+          settings: { command_access: { privacy: { deny: { users: [deniedUser] } } } },
+        }),
+        isEntitled: vi.fn().mockResolvedValue(true),
+      } as never,
+      countCommandLocale,
+      recordFirstCommandLocale,
+    });
+    dispose = env.dispose;
+
+    const f = fakeInteraction({
+      kind: 'command',
+      commandName: 'private',
+      userId: deniedUser,
+      voiceChannelId: 'room-1',
+      locale: 'pl',
+    });
+    env.client.emit('interactionCreate', f.interaction);
+    await flush();
+
+    expect(countCommandLocale).not.toHaveBeenCalled();
+    expect(recordFirstCommandLocale).not.toHaveBeenCalled();
+  });
+});

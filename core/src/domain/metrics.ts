@@ -167,6 +167,8 @@ export const METRICS = {
   CONTROL_PANEL_FAILED: 'control_panel.failed',
   /** Slash commands invoked, keyed by command name. */
   COMMANDS_INVOKED: 'commands.invoked',
+  /** Slash commands invoked, keyed by the invoking user's Discord locale. */
+  COMMANDS_LOCALE: 'commands.locale',
   /** Handled errors, keyed by coarse category. */
   ERRORS: 'errors',
   /**
@@ -329,6 +331,12 @@ const DEFINITIONS: Record<MetricName, MetricDefinition> = {
     scope: 'fleet',
     dimension: 'command name',
     describe: 'Slash commands invoked. The one product metric nothing else can recover.',
+  },
+  [METRICS.COMMANDS_LOCALE]: {
+    kind: 'counter',
+    scope: 'fleet',
+    dimension: 'discord locale',
+    describe: 'Slash commands invoked per Discord client locale, for localization sizing.',
   },
   [METRICS.ERRORS]: {
     kind: 'counter',

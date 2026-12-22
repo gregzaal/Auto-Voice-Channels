@@ -37,6 +37,14 @@ export const guildRowSchema = z.object({
   name: z.string().nullish(),
   iconHash: z.string().nullish(),
   ownerId: z.string().nullish(),
+  /**
+   * Guild locale signals for measuring localization demand (`preferred_locale`
+   * from Discord, `first_command_locale` from the first command run in this
+   * guild). `.nullish()` for the same rolling-deploy reason as the identity
+   * columns above.
+   */
+  preferredLocale: z.string().nullish(),
+  firstCommandLocale: z.string().nullish(),
   memberCount: z.number().int().nullable(),
   memberCountUpdatedAt: z.date().nullable(),
   tier: z.enum(TIER_IDS).nullable(),
@@ -199,10 +207,24 @@ export class GuildRepository {
    */
   async recordIdentity(
     guildId: string,
-    identity: { name: string; iconHash: string | null; ownerId: string | null },
+    identity: {
+      name: string;
+      iconHash: string | null;
+      ownerId: string | null;
+      preferredLocale?: string | null;
+    },
   ): Promise<void> {
+    const preferredLocale =
+      identity.preferredLocale === undefined
+        ? undefined
+        : identity.preferredLocale?.trim().slice(0, 32) || null;
     const [current] = await this.db
-      .select({ name: guilds.name, iconHash: guilds.iconHash, ownerId: guilds.ownerId })
+      .select({
+        name: guilds.name,
+        iconHash: guilds.iconHash,
+        ownerId: guilds.ownerId,
+        preferredLocale: guilds.preferredLocale,
+      })
       .from(guilds)
       .where(eq(guilds.guildId, guildId))
       .limit(1);
@@ -211,17 +233,43 @@ export class GuildRepository {
       current &&
       current.name === identity.name &&
       current.iconHash === identity.iconHash &&
-      current.ownerId === identity.ownerId
+      current.ownerId === identity.ownerId &&
+      (preferredLocale === undefined || current.preferredLocale === preferredLocale)
     ) {
       return;
     }
 
+    const patch = {
+      name: identity.name,
+      iconHash: identity.iconHash,
+      ownerId: identity.ownerId,
+      ...(preferredLocale !== undefined ? { preferredLocale } : {}),
+    };
+
     await this.db
       .insert(guilds)
-      .values({ guildId, ...identity })
+      .values({ guildId, ...patch })
       .onConflictDoUpdate({
         target: guilds.guildId,
-        set: { ...identity, updatedAt: new Date() },
+        set: { ...patch, updatedAt: new Date() },
+      });
+  }
+
+  /**
+   * Stamps the Discord `interaction.locale` of the first slash command that ran
+   * in this guild. Write-once: concurrent or later calls for a guild that
+   * already has a value are a DB-side no-op (`WHERE first_command_locale IS NULL`).
+   */
+  async recordFirstCommandLocale(guildId: string, locale: string): Promise<void> {
+    const trimmed = locale.trim().slice(0, 32);
+    if (!trimmed) return;
+    await this.db
+      .insert(guilds)
+      .values({ guildId, firstCommandLocale: trimmed })
+      .onConflictDoUpdate({
+        target: guilds.guildId,
+        set: { firstCommandLocale: trimmed, updatedAt: new Date() },
+        setWhere: isNull(guilds.firstCommandLocale),
       });
   }
 

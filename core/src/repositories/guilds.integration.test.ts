@@ -331,4 +331,116 @@ describe('GuildRepository (integration)', () => {
       expect(await overdue()).toBe(start);
     });
   });
+
+  describe('guild locale telemetry', () => {
+    const PAST = new Date('2025-01-01T00:00:00.000Z');
+
+    it('recordIdentity stores preferredLocale, skips no-op writes, trims/caps, and updates changes', async () => {
+      await repo.recordIdentity('g-loc-1', {
+        name: 'Alpha',
+        iconHash: null,
+        ownerId: '100',
+        preferredLocale: ' de ',
+      });
+      const first = await repo.getOrThrow('g-loc-1');
+      expect(first.preferredLocale).toBe('de');
+
+      // Backdate updated_at so a spurious UPDATE would visibly move it.
+      await env.handle.pool.query('UPDATE guilds SET updated_at = $1 WHERE guild_id = $2', [
+        PAST,
+        'g-loc-1',
+      ]);
+
+      // Identical values are a no-op (updatedAt must stay at PAST).
+      await repo.recordIdentity('g-loc-1', {
+        name: 'Alpha',
+        iconHash: null,
+        ownerId: '100',
+        preferredLocale: 'de',
+      });
+      const unchanged = await repo.getOrThrow('g-loc-1');
+      expect(unchanged.updatedAt.getTime()).toBe(PAST.getTime());
+
+      // Changing only preferredLocale writes the new value (capped at 32 chars).
+      const longLocale = 'x'.repeat(40);
+      await repo.recordIdentity('g-loc-1', {
+        name: 'Alpha',
+        iconHash: null,
+        ownerId: '100',
+        preferredLocale: longLocale,
+      });
+      const capped = await repo.getOrThrow('g-loc-1');
+      expect(capped.preferredLocale).toBe('x'.repeat(32));
+      expect(capped.updatedAt.getTime()).toBeGreaterThan(PAST.getTime());
+
+      // Blank string normalizes to null.
+      await repo.recordIdentity('g-loc-1', {
+        name: 'Alpha',
+        iconHash: null,
+        ownerId: '100',
+        preferredLocale: '   ',
+      });
+      expect((await repo.getOrThrow('g-loc-1')).preferredLocale).toBeNull();
+
+      await repo.recordIdentity('g-loc-1', {
+        name: 'Alpha',
+        iconHash: null,
+        ownerId: '100',
+        preferredLocale: 'ja',
+      });
+
+      // Omitting preferredLocale leaves the existing value untouched.
+      await repo.recordIdentity('g-loc-1', {
+        name: 'Alpha Renamed',
+        iconHash: null,
+        ownerId: '100',
+      });
+      const renamed = await repo.getOrThrow('g-loc-1');
+      expect(renamed.name).toBe('Alpha Renamed');
+      expect(renamed.preferredLocale).toBe('ja');
+    });
+
+    it('recordFirstCommandLocale creates a row if absent and is strictly write-once', async () => {
+      await repo.recordFirstCommandLocale('g-loc-new', 'pt-BR');
+      const created = await repo.getOrThrow('g-loc-new');
+      expect(created.firstCommandLocale).toBe('pt-BR');
+
+      await env.handle.pool.query('UPDATE guilds SET updated_at = $1 WHERE guild_id = $2', [
+        PAST,
+        'g-loc-new',
+      ]);
+
+      // A second call with a different locale must NOT overwrite it or touch updatedAt.
+      await repo.recordFirstCommandLocale('g-loc-new', 'en-US');
+      const after = await repo.getOrThrow('g-loc-new');
+      expect(after.firstCommandLocale).toBe('pt-BR');
+      expect(after.updatedAt.getTime()).toBe(PAST.getTime());
+    });
+
+    it('recordFirstCommandLocale stamps an existing row once, trims/caps, and ignores blanks', async () => {
+      await repo.ensure('g-loc-existing');
+      await repo.recordFirstCommandLocale('g-loc-existing', '   ');
+      expect((await repo.getOrThrow('g-loc-existing')).firstCommandLocale).toBeNull();
+
+      await repo.recordFirstCommandLocale('g-loc-existing', ` ${'y'.repeat(40)} `);
+      expect((await repo.getOrThrow('g-loc-existing')).firstCommandLocale).toBe('y'.repeat(32));
+
+      await repo.recordFirstCommandLocale('g-loc-existing', 'de');
+      expect((await repo.getOrThrow('g-loc-existing')).firstCommandLocale).toBe('y'.repeat(32));
+    });
+
+    it('recordFirstCommandLocale settles cleanly under concurrent first commands', async () => {
+      await repo.ensure('g-loc-race');
+      const candidates = ['de', 'fr', 'ja', 'ko', 'pl'];
+      await Promise.all(
+        candidates.map((locale) => repo.recordFirstCommandLocale('g-loc-race', locale)),
+      );
+      const winner = (await repo.getOrThrow('g-loc-race')).firstCommandLocale;
+      expect(candidates).toContain(winner);
+
+      // Once settled, later writes still cannot replace the winner.
+      await repo.recordFirstCommandLocale('g-loc-race', 'en-US');
+      expect((await repo.getOrThrow('g-loc-race')).firstCommandLocale).toBe(winner);
+    });
+  });
 });

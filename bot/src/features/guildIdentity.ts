@@ -25,11 +25,15 @@ export interface GuildIdentityDeps {
  */
 export function registerGuildIdentity(deps: GuildIdentityDeps): () => void {
   const capture = (guild: Guild, source: string): void => {
+    // An unavailable guild during a shard outage can lack `preferredLocale`,
+    // which would otherwise overwrite an already-recorded value with null.
+    if (guild.available === false) return;
     void deps.guilds
       .recordIdentity(guild.id, {
         name: guild.name,
         iconHash: guild.icon,
         ownerId: guild.ownerId,
+        preferredLocale: guild.preferredLocale || null,
       })
       .catch((err: unknown) => {
         // Never escalate: this is operator convenience, and a guild whose name
@@ -50,6 +54,22 @@ export function registerGuildIdentity(deps: GuildIdentityDeps): () => void {
 }
 
 /**
+ * Counts cached guilds by Discord `preferredLocale`, sorted by count
+ * descending (alphabetical tie-break) for `GET /diagnostics`.
+ */
+export function preferredLocaleHistogram(
+  guilds: Iterable<{ preferredLocale?: string | null }>,
+): Record<string, number> {
+  const counts = new Map<string, number>();
+  for (const guild of guilds) {
+    const locale = guild.preferredLocale?.trim() || 'unknown';
+    counts.set(locale, (counts.get(locale) ?? 0) + 1);
+  }
+  const entries = [...counts.entries()].sort(([a, ac], [b, bc]) => bc - ac || a.localeCompare(b));
+  return Object.fromEntries(entries);
+}
+
+/**
  * Captures identity for every guild already in cache.
  *
  * The `guildCreate` listener above misses the entire existing fleet: the initial
@@ -64,11 +84,13 @@ export function registerGuildIdentity(deps: GuildIdentityDeps): () => void {
 export async function backfillGuildIdentities(deps: GuildIdentityDeps): Promise<number> {
   let recorded = 0;
   for (const guild of deps.client.guilds.cache.values()) {
+    if (guild.available === false) continue;
     try {
       await deps.guilds.recordIdentity(guild.id, {
         name: guild.name,
         iconHash: guild.icon,
         ownerId: guild.ownerId,
+        preferredLocale: guild.preferredLocale || null,
       });
       recorded += 1;
     } catch (err) {

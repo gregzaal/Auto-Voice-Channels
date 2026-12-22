@@ -361,6 +361,17 @@ export interface InteractionDeps {
    * unless it is counted as it happens.
    */
   countCommand?: (commandName: string) => void;
+  /**
+   * Counts the invoking user's Discord client locale for a command that ran.
+   * Optional for the same reason as {@link countCommand}.
+   */
+  countCommandLocale?: (locale: string) => void;
+  /**
+   * Stamps the first command locale seen for a guild, fire-and-forget. Called
+   * only when the uncached guild row read in `route` still has no
+   * `firstCommandLocale`, so subsequent commands incur no write.
+   */
+  recordFirstCommandLocale?: (guildId: string, locale: string) => void;
 }
 
 const KICK_PREFIX = 'avc:kick:';
@@ -488,7 +499,9 @@ export function registerInteractionHandler(deps: InteractionDeps): () => void {
     // and a second one: this read is uncached, so it is never staler than the
     // `/restrict` write that preceded this click, which a cache hit could be.
     const settings = guildRow?.settings;
-    if (interaction.isChatInputCommand()) return handleCommand(interaction, entitled, settings);
+    if (interaction.isChatInputCommand()) {
+      return handleCommand(interaction, entitled, settings, guildRow?.firstCommandLocale ?? null);
+    }
     if (interaction.isButton()) return handleButton(interaction, entitled, settings);
     if (interaction.isChannelSelectMenu()) return handleChannelSelect(interaction, settings);
     if (interaction.isStringSelectMenu()) {
@@ -686,6 +699,7 @@ export function registerInteractionHandler(deps: InteractionDeps): () => void {
     interaction: ChatInputCommandInteraction,
     entitled: boolean,
     settings: StoredSettings,
+    firstCommandLocale: string | null,
   ): Promise<void> {
     const guildId = interaction.guildId!;
     const userId = interaction.user.id;
@@ -715,6 +729,13 @@ export function registerInteractionHandler(deps: InteractionDeps): () => void {
      * refusals into usage and make a gated guild look like an active one.
      */
     deps.countCommand?.(interaction.commandName);
+    const locale = interaction.locale?.trim().slice(0, 32);
+    if (locale) {
+      deps.countCommandLocale?.(locale);
+      if (!firstCommandLocale) {
+        deps.recordFirstCommandLocale?.(guildId, locale);
+      }
+    }
 
     /**
      * Commands that talk to Discord before they can answer.

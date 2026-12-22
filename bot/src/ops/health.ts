@@ -165,6 +165,11 @@ export interface DiagnosticsReport {
    * process on one address shares the allowance.
    */
   invalidRequests?: Record<string, unknown>;
+  /**
+   * Histogram of Discord `guild.preferredLocale` across guilds cached on this
+   * instance, sorted by count descending. Absent on an idling instance.
+   */
+  guildPreferredLocales?: Record<string, number>;
 }
 
 export interface HealthServerOptions {

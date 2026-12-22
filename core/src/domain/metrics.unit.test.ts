@@ -33,6 +33,7 @@ describe('metric definitions', () => {
 
   it('describes the dimension of every keyed metric', () => {
     expect(metricDefinition(METRICS.COMMANDS_INVOKED).dimension).toBe('command name');
+    expect(metricDefinition(METRICS.COMMANDS_LOCALE).dimension).toBe('discord locale');
     expect(metricDefinition(METRICS.GUILDS_STATUS).dimension).toBe('auth status');
     expect(metricDefinition(METRICS.ROOMS_CREATED).dimension).toBeNull();
   });
@@ -55,6 +56,7 @@ describe('metric scope', () => {
     expect(metricFleet(METRICS.ROOMS_CREATED, 'beta')).toBe('beta');
     expect(metricFleet(METRICS.ROOMS_CREATED, 'prod')).toBe('prod');
     expect(metricFleet(METRICS.COMMANDS_INVOKED, 'beta')).toBe('beta');
+    expect(metricFleet(METRICS.COMMANDS_LOCALE, 'prod')).toBe('prod');
   });
 
   /** The sentinel must never be a real fleet, or the enum columns would take it. */

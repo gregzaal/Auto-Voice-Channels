@@ -105,7 +105,11 @@ import {
   ExpiredJoinNotifier,
   registerGuildOnboarding,
 } from './features/billing/index.js';
-import { backfillGuildIdentities, registerGuildIdentity } from './features/guildIdentity.js';
+import {
+  backfillGuildIdentities,
+  preferredLocaleHistogram,
+  registerGuildIdentity,
+} from './features/guildIdentity.js';
 import { readCommandAccess } from './features/voice/commandAccess.js';
 import { readTextChannelRole } from './features/voice/guildSettings.js';
 import { COMMIT, VERSION } from './version.js';
@@ -926,6 +930,12 @@ async function main(): Promise<void> {
     reportError: (message, context) => errorReporter.report('interaction.failed', message, context),
     countCommand: (commandName) =>
       metricsCollector.increment(METRICS.COMMANDS_INVOKED, commandName),
+    countCommandLocale: (locale) => metricsCollector.increment(METRICS.COMMANDS_LOCALE, locale),
+    recordFirstCommandLocale: (guildId, locale) => {
+      void guildsRepo.recordFirstCommandLocale(guildId, locale).catch((err: unknown) => {
+        logger.warn({ err, guildId }, 'failed to record first command locale');
+      });
+    },
     logger,
   });
 
@@ -1664,6 +1674,7 @@ async function main(): Promise<void> {
         /** `{ configured: false }` without a fence, which is every self-host. */
         fence: fence ? { ...fence.stats } : { configured: false },
         invalidRequests: { ...invalidRequests.stats },
+        guildPreferredLocales: preferredLocaleHistogram(client.guilds.cache.values()),
       };
     },
   });

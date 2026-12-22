@@ -105,6 +105,18 @@ export const guilds = pgTable('guilds', {
   /** Icon hash only; the CDN URL is derived, so a CDN move is not a migration. */
   iconHash: text('icon_hash'),
   ownerId: text('owner_id'),
+  /**
+   * Discord's guild `preferred_locale`, denormalized from `GUILD_CREATE`/
+   * `GUILD_UPDATE` beside `name`/`icon_hash`/`owner_id`. Defaults to `en-US` on
+   * non-Community servers, so it is a weak signal on its own; kept beside
+   * `first_command_locale` to measure install-to-first-room drop-off by locale.
+   */
+  preferredLocale: text('preferred_locale'),
+  /**
+   * Discord `interaction.locale` of the first slash command that ran in this
+   * guild. Write-once (never overwritten once set) and carries no user ID.
+   */
+  firstCommandLocale: text('first_command_locale'),
   /** Latest member-count sample (a hint, never ground truth). */
   memberCount: integer('member_count'),
   memberCountUpdatedAt: timestamp('member_count_updated_at', { withTimezone: true }),
